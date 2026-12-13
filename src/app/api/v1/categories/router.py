@@ -2,7 +2,6 @@
 
 Static routes are declared before "/{id}", or the catch-all swallows them.
 """
-import contextlib
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -10,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.categories import service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.schemas.category import (
     CategoryGroupResponse,
     CategoryResponse,
@@ -70,12 +69,11 @@ async def create_group(
     current_user: dict = Depends(require_permission("category.create")),
 ):
     group = await service.create_group(db, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="create",
-            module="category-groups", entity_id=str(group.id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="create",
+        module="category-groups", entity_id=str(group.id), request=request,
+        refresh=(group,),
+    )
     return SuccessResponse(data=group)
 
 
@@ -115,12 +113,11 @@ async def update_group(
     current_user: dict = Depends(require_permission("category.update")),
 ):
     group = await service.update_group(db, group_id, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="update",
-            module="category-groups", entity_id=str(group_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="update",
+        module="category-groups", entity_id=str(group_id), request=request,
+        refresh=(group,),
+    )
     return SuccessResponse(data=group)
 
 
@@ -132,12 +129,10 @@ async def delete_group(
     current_user: dict = Depends(require_permission("category.delete")),
 ):
     await service.delete_group(db, group_id)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="delete",
-            module="category-groups", entity_id=str(group_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="delete",
+        module="category-groups", entity_id=str(group_id), request=request,
+    )
     return SuccessResponse(data={"deleted": True})
 
 
@@ -154,12 +149,11 @@ async def create_category(
     current_user: dict = Depends(require_permission("category.create")),
 ):
     row = await service.create_category(db, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="create",
-            module="categorys", entity_id=str(row.id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="create",
+        module="categorys", entity_id=str(row.id), request=request,
+        refresh=(row,),
+    )
     return SuccessResponse(data=row)
 
 
@@ -174,12 +168,11 @@ async def deprecate_category(
     current_user: dict = Depends(require_permission("category.update")),
 ):
     row = await service.deprecate_category(db, category_id, payload.reason)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="deprecate",
-            module="categorys", entity_id=str(category_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="deprecate",
+        module="categorys", entity_id=str(category_id), request=request,
+        refresh=(row,),
+    )
     return SuccessResponse(data=row)
 
 
@@ -193,12 +186,11 @@ async def restore_category(
     current_user: dict = Depends(require_permission("category.update")),
 ):
     row = await service.restore_category(db, category_id)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="restore",
-            module="categorys", entity_id=str(category_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="restore",
+        module="categorys", entity_id=str(category_id), request=request,
+        refresh=(row,),
+    )
     return SuccessResponse(data=row)
 
 
@@ -220,12 +212,11 @@ async def update_category(
     current_user: dict = Depends(require_permission("category.update")),
 ):
     row = await service.update_category(db, category_id, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="update",
-            module="categorys", entity_id=str(category_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="update",
+        module="categorys", entity_id=str(category_id), request=request,
+        refresh=(row,),
+    )
     return SuccessResponse(data=row)
 
 
@@ -237,10 +228,8 @@ async def delete_category(
     current_user: dict = Depends(require_permission("category.delete")),
 ):
     await service.delete_category(db, category_id)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="delete",
-            module="categorys", entity_id=str(category_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="delete",
+        module="categorys", entity_id=str(category_id), request=request,
+    )
     return SuccessResponse(data={"deleted": True})

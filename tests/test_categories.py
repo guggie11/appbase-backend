@@ -621,3 +621,44 @@ async def test_picker_is_ordered_by_order_index_then_name(test_db):
 
     names = [c.name for c in await service.list_by_group_code(test_db, "ordered")]
     assert names == ["Zulu", "Alpha", "Bravo", "Charlie"]
+
+
+# ---------------------------------------------------------------------------
+# audit_after_commit when the database is gone (#107 review). A dropped
+# connection fails the audit commit AND the reload after rollback; neither may
+# escape, or a change that is already committed comes back as a 500.
+# ---------------------------------------------------------------------------
+
+
+class _DeadSession:
+    """Every call fails, the way a session does after the connection drops."""
+
+    def add(self, obj):
+        pass
+
+    async def flush(self):
+        raise ConnectionError("connection lost")
+
+    async def commit(self):
+        raise ConnectionError("connection lost")
+
+    async def rollback(self):
+        raise ConnectionError("connection lost")
+
+    async def refresh(self, obj):
+        raise ConnectionError("connection lost")
+
+
+@pytest.mark.asyncio
+async def test_audit_helper_never_raises_even_when_recovery_fails(caplog):
+    from app.core.audit import audit_after_commit
+
+    caplog.set_level("ERROR")
+    await audit_after_commit(
+        _DeadSession(), user_id=None, action="create", module="category-groups",
+        entity_id="abc", refresh=(object(),),
+    )
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "audit entry lost" in messages
+    # The failed recovery is reported too, not swallowed in its place.
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) >= 2

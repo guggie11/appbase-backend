@@ -398,3 +398,83 @@ async def test_deprecating_a_parent_empties_its_branch_in_pickers(
 
     await async_client.post(f"{PREFIX}/{java}/restore", headers=headers)
     assert await picker() == ["Bali", "Java"]
+
+
+# ---------------------------------------------------------------------------
+# Audit failures (#107). The change is already committed when its audit entry
+# is written, so the response stays 200 (a 500 would make a client retry a
+# create that happened) -- but the failure must reach the log, never vanish.
+# ---------------------------------------------------------------------------
+
+
+async def _failing_log_action_db(db, **kwargs):
+    """A real database failure: an audit row that violates NOT NULL."""
+    from app.models.audit import AuditLog
+
+    db.add(AuditLog(id=uuid.uuid4(), action=kwargs["action"], module=None))
+    await db.flush()
+
+
+async def _failing_log_action_py(db, **kwargs):
+    raise RuntimeError("audit backend down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_failing_log_action_db, _failing_log_action_py])
+async def test_a_failed_audit_is_logged_not_swallowed(
+    async_client, test_db, create_test_user, create_role, assign_role,
+    monkeypatch, caplog, failure,
+):
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, f"cat-audit-{failure.__name__}@example.com", ALL)
+    import app.core.audit as audit
+
+    monkeypatch.setattr(audit, "log_action", failure)
+    caplog.set_level("ERROR")
+
+    code = f"audit-{failure.__name__[-2:]}"
+    res = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Audit Probe", "code": code}, headers=headers,
+    )
+
+    # The change itself stands and the response describes it fully...
+    assert res.status_code == 201 or res.status_code == 200, res.text
+    assert res.json()["data"]["code"] == code
+    listed = await async_client.get(f"{PREFIX}/groups", headers=headers)
+    assert code in [g["code"] for g in listed.json()["data"]]
+    # ...and the lost audit entry is visible in the log, with what it was for.
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert errors, "audit failure produced no log record"
+    assert any("category-groups" in r.getMessage() and "create" in r.getMessage()
+               for r in errors)
+
+
+@pytest.mark.asyncio
+async def test_a_successful_mutation_still_writes_its_audit_row(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    from app.models.audit import AuditLog
+
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-audit-ok@example.com", ALL)
+    res = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Audited", "code": "audited"}, headers=headers,
+    )
+    gid = res.json()["data"]["id"]
+    # A separate session: an uncommitted audit row is visible in the request's
+    # own session but would be lost when it closes.
+    from tests.conftest import TestSessionLocal
+
+    async with TestSessionLocal() as other:
+        rows = (await other.execute(
+            select(AuditLog).where(AuditLog.entity_id == gid, AuditLog.action == "create")
+        )).scalars().all()
+    assert len(rows) == 1
+
+
+def test_no_audit_call_in_the_categories_router_is_wrapped_in_suppress():
+    import inspect
+
+    import app.api.v1.categories.router as router
+
+    assert "suppress(" not in inspect.getsource(router)

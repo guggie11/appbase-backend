@@ -1,4 +1,5 @@
 """Audit log helper: log_action()."""
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -76,3 +77,45 @@ async def log_action(
     # We intentionally do NOT commit here — the caller is responsible for commit.
     # This lets log_action be part of an existing transaction.
     await db.flush()
+
+
+logger = logging.getLogger(__name__)
+
+
+async def audit_after_commit(
+    db: AsyncSession,
+    *,
+    action: str,
+    module: str,
+    refresh: tuple = (),
+    **kwargs: Any,
+) -> None:
+    """Write and commit an audit entry for a change that is already committed.
+
+    A failure here must not undo or hide the change, so it is not raised: a
+    500 would make a client retry a create that already happened. It must not
+    vanish either, which is what `contextlib.suppress` did: it is logged with
+    enough to find the change. The session is rolled back so it stays usable,
+    and the objects in `refresh` are reloaded because a rollback expires them.
+    """
+    try:
+        await log_action(db, action=action, module=module, **kwargs)
+        await db.commit()
+    except Exception:
+        logger.exception(
+            "audit entry lost: action=%s module=%s entity_id=%s user_id=%s",
+            action, module, kwargs.get("entity_id"), kwargs.get("user_id"),
+        )
+        # Recovery can fail for the same reason the audit did (a dropped
+        # connection). It is reported, but never allowed to turn a committed
+        # change into a 500.
+        try:
+            await db.rollback()
+            for obj in refresh:
+                await db.refresh(obj)
+        except Exception:
+            logger.exception(
+                "session not recovered after lost audit entry: action=%s "
+                "module=%s entity_id=%s",
+                action, module, kwargs.get("entity_id"),
+            )
