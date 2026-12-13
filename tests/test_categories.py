@@ -528,3 +528,96 @@ async def test_inactive_group_items_stay_visible_to_admins(test_db):
 
     tree = await service.get_group_tree(test_db, group.id)
     assert [c.code for c in tree] == ["kept"]
+
+
+# ---------------------------------------------------------------------------
+# Deprecation and the tree (#106). Read-time rule, no cascade write: an item
+# reaches a picker only if it and every ancestor are active. Restoring the
+# parent then brings its children back with their own status intact.
+# ---------------------------------------------------------------------------
+
+
+async def _picker_codes(db, group_code):
+    return sorted(c.code for c in await service.list_by_group_code(db, group_code))
+
+
+@pytest.mark.asyncio
+async def test_children_of_a_deprecated_parent_leave_the_picker(test_db):
+    group = await _group(test_db, code="dep-tree")
+    parent = await _item(test_db, group, "parent")
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+    await _item(test_db, group, "grandchild", parent_id=child.id)
+    await _item(test_db, group, "sibling")
+
+    await service.deprecate_category(test_db, parent.id, "retired")
+
+    assert await _picker_codes(test_db, "dep-tree") == ["sibling"]
+
+
+@pytest.mark.asyncio
+async def test_restoring_the_parent_brings_its_children_back(test_db):
+    group = await _group(test_db, code="dep-back")
+    parent = await _item(test_db, group, "parent")
+    await _item(test_db, group, "child", parent_id=parent.id)
+
+    await service.deprecate_category(test_db, parent.id, "retired")
+    await service.restore_category(test_db, parent.id)
+
+    assert await _picker_codes(test_db, "dep-back") == ["child", "parent"]
+
+
+@pytest.mark.asyncio
+async def test_a_child_deprecated_on_its_own_stays_deprecated(test_db):
+    """Its own reason must survive the parent's deprecate/restore round trip."""
+    group = await _group(test_db, code="dep-own")
+    parent = await _item(test_db, group, "parent")
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+    await service.deprecate_category(test_db, child.id, "own reason")
+
+    await service.deprecate_category(test_db, parent.id, "parent reason")
+    await service.restore_category(test_db, parent.id)
+
+    row = await service.get_category(test_db, child.id)
+    assert (row.status, row.deprecated_reason) == ("deprecated", "own reason")
+    assert await _picker_codes(test_db, "dep-own") == ["parent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_restore_is_refused_under_a_deprecated_ancestor(test_db, depth):
+    group = await _group(test_db, code=f"dep-refuse-{depth}")
+    top = await _item(test_db, group, "top")
+    parent = await _item(test_db, group, "mid", parent_id=top.id) if depth == 2 else top
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+    await service.deprecate_category(test_db, child.id, "own reason")
+    await service.deprecate_category(test_db, top.id, "retired")
+
+    with pytest.raises(AppException) as exc:
+        await service.restore_category(test_db, child.id)
+    assert exc.value.status_code == 409
+    row = await service.get_category(test_db, child.id)
+    assert row.status == "deprecated"
+
+
+@pytest.mark.asyncio
+async def test_restore_under_an_active_parent_still_works(test_db):
+    group = await _group(test_db, code="dep-ok")
+    parent = await _item(test_db, group, "parent")
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+    await service.deprecate_category(test_db, child.id, "own reason")
+
+    row = await service.restore_category(test_db, child.id)
+    assert row.status == "active"
+
+
+@pytest.mark.asyncio
+async def test_picker_is_ordered_by_order_index_then_name(test_db):
+    """No test pinned this before #106 moved the ordering out of SQL."""
+    group = await _group(test_db, code="ordered")
+    for code, name, order in [("c", "Charlie", 2), ("b", "Bravo", 1),
+                              ("a2", "Alpha", 1), ("z", "Zulu", 0)]:
+        row = await _item(test_db, group, code, name=name)
+        await service.update_category(test_db, row.id, UpdateCategoryRequest(order_index=order))
+
+    names = [c.name for c in await service.list_by_group_code(test_db, "ordered")]
+    assert names == ["Zulu", "Alpha", "Bravo", "Charlie"]

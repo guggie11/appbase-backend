@@ -355,3 +355,46 @@ async def test_inactive_group_gives_pickers_an_empty_200(
     res = await async_client.get(f"{PREFIX}/by-group/seasonal", headers=headers)
     assert res.status_code == 200
     assert res.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_deprecating_a_parent_empties_its_branch_in_pickers(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#106 at the endpoints: deprecate hides the branch, restore of a child
+    under it is a 409, restoring the parent brings the branch back."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-branch@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Regions", "code": "regions"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+
+    async def make(name, parent_id=None):
+        res = await async_client.post(
+            PREFIX + "/",
+            json={"group_id": group_id, "name": name, "parent_id": parent_id},
+            headers=headers,
+        )
+        return res.json()["data"]["id"]
+
+    java = await make("Java")
+    bandung = await make("Bandung", java)
+    await make("Bali")
+
+    async def picker():
+        res = await async_client.get(f"{PREFIX}/by-group/regions", headers=headers)
+        return sorted(c["name"] for c in res.json()["data"])
+
+    await async_client.post(f"{PREFIX}/{bandung}/deprecate",
+                            json={"reason": "merged"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{java}/deprecate",
+                            json={"reason": "split"}, headers=headers)
+    assert await picker() == ["Bali"]
+
+    refused = await async_client.post(f"{PREFIX}/{bandung}/restore", headers=headers)
+    assert refused.status_code == 409
+
+    await async_client.post(f"{PREFIX}/{java}/restore", headers=headers)
+    assert await picker() == ["Bali", "Java"]
