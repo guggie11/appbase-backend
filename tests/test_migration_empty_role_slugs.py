@@ -61,3 +61,15 @@ def test_downgrade_leaves_the_data_alone():
 
 def test_the_migration_follows_the_current_head():
     assert _load().down_revision == "a1c2e3d4f5b6"
+
+
+def test_upgrade_does_not_fail_when_the_generated_slug_is_taken():
+    """#121 review: a user can name a role so its slug is "role-<that id>".
+    The UPDATE then hit the unique constraint and aborted the whole
+    migration, leaving the deploy stuck. The migration picks a free slug."""
+    taken = "role-" + BROKEN.hex
+    out = _run(lambda m: m.upgrade(), [(BROKEN, ""), (FINE, taken)])
+    assert out[str(FINE)] == taken  # the user's role is untouched
+    fixed = out[str(BROKEN)]
+    assert fixed and fixed != taken and fixed.startswith(taken)
+    assert len(set(out.values())) == len(out)

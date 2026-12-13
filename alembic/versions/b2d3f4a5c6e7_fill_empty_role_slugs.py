@@ -28,11 +28,33 @@ def upgrade() -> None:
     # PostgreSQL (uuid) and SQLite (32 hex chars) need no dialect SQL.
     rows = conn.execute(sa.text("SELECT id FROM roles WHERE slug = ''")).all()
     for (role_id,) in rows:
-        slug = "role-" + uuid.UUID(str(role_id)).hex
+        slug = _free_slug(conn, "role-" + uuid.UUID(str(role_id)).hex)
         conn.execute(
             sa.text("UPDATE roles SET slug = :slug WHERE slug = '' AND id = :id"),
             {"slug": slug, "id": role_id},
         )
+
+
+def _free_slug(conn, base: str) -> str:
+    """base, or base-2, base-3, ... whichever no role holds yet.
+
+    A user can name a role so its slug equals "role-<this id>"; taking it
+    blindly would hit the unique constraint and abort the whole migration,
+    leaving the deploy stuck. Checked first instead of caught: this runs
+    once, offline, with no concurrent writer worth racing.
+    """
+    taken = {
+        row[0]
+        for row in conn.execute(
+            sa.text("SELECT slug FROM roles WHERE slug = :b OR slug LIKE :p"),
+            {"b": base, "p": base + "-%"},
+        )
+    }
+    slug, n = base, 1
+    while slug in taken:
+        n += 1
+        slug = f"{base}-{n}"
+    return slug
 
 
 def downgrade() -> None:
