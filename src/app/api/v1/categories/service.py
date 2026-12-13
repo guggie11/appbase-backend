@@ -400,6 +400,21 @@ async def deprecate_category(
 
 async def restore_category(db: AsyncSession, category_id: uuid.UUID) -> Category:
     row = await get_category(db, category_id)
+
+    # An active item under a deprecated ancestor would still be hidden from
+    # every picker, so the restore would look done while changing nothing.
+    by_id = await _rows_by_id(db, row.group_id)
+    blocker = _first_deprecated_ancestor(row, by_id)
+    if blocker is not None:
+        raise AppException(
+            code="CONFLICT",
+            message=(
+                f"Induk '{blocker.name}' masih deprecated; "
+                "pulihkan induknya lebih dulu"
+            ),
+            status_code=409,
+        )
+
     row.status = "active"
     row.deprecated_reason = None
     await db.commit()
@@ -441,12 +456,36 @@ async def list_by_group_code(db: AsyncSession, code: str) -> list[Category]:
     group = await get_group_by_code(db, code)
     if not group.is_active:
         return []
-    return list(
-        (
-            await db.execute(
-                select(Category)
-                .where(Category.group_id == group.id, Category.status == "active")
-                .order_by(Category.order_index, Category.name)
-            )
-        ).scalars().all()
-    )
+    # Deprecating a parent hides its whole subtree. This is decided here, at
+    # read time, rather than by writing "deprecated" onto every descendant:
+    # restoring the parent then brings back exactly what it hid, and a child
+    # deprecated for its own reason keeps that reason.
+    by_id = await _rows_by_id(db, group.id)
+    visible = [
+        row
+        for row in by_id.values()
+        if row.status == "active" and _first_deprecated_ancestor(row, by_id) is None
+    ]
+    return sorted(visible, key=lambda c: (c.order_index, c.name))
+
+
+async def _rows_by_id(db: AsyncSession, group_id: uuid.UUID) -> dict:
+    """Every item of one group in one query; parents are always in the same group."""
+    rows = (
+        await db.execute(select(Category).where(Category.group_id == group_id))
+    ).scalars().all()
+    return {row.id: row for row in rows}
+
+
+def _first_deprecated_ancestor(row: Category, by_id: dict) -> Category | None:
+    seen = {row.id}
+    parent_id = row.parent_id
+    while parent_id is not None and parent_id not in seen:
+        parent = by_id.get(parent_id)
+        if parent is None:
+            return None
+        if parent.status != "active":
+            return parent
+        seen.add(parent_id)
+        parent_id = parent.parent_id
+    return None
