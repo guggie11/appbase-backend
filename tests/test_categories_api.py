@@ -290,3 +290,42 @@ async def test_group_code_cannot_be_changed_through_the_api(
     )
     res = await async_client.get(f"{PREFIX}/groups/{group_id}", headers=headers)
     assert res.json()["data"]["code"] == "region"
+
+
+@pytest.mark.asyncio
+async def test_patch_with_parent_id_null_moves_to_root_over_http(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#104 end to end: JSON null must survive parsing as "sent", not "omitted"."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-to-root@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Root Move", "code": "root-move"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+    parent = await async_client.post(
+        PREFIX + "/", json={"group_id": group_id, "name": "Parent"}, headers=headers,
+    )
+    child = await async_client.post(
+        PREFIX + "/",
+        json={"group_id": group_id, "name": "Child",
+              "parent_id": parent.json()["data"]["id"], "description": "temp"},
+        headers=headers,
+    )
+    child_id = child.json()["data"]["id"]
+
+    res = await async_client.patch(
+        f"{PREFIX}/{child_id}", json={"parent_id": None, "description": None},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["parent_id"] is None
+    assert res.json()["data"]["description"] is None
+
+    # A rename that omits parent_id must not move the item back or elsewhere.
+    res = await async_client.patch(
+        f"{PREFIX}/{child_id}", json={"name": "Renamed"}, headers=headers,
+    )
+    assert res.json()["data"]["parent_id"] is None
+    assert res.json()["data"]["name"] == "Renamed"

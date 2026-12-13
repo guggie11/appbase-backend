@@ -31,6 +31,17 @@ def _slugify(value: str, max_length: int) -> str:
     return slug.strip("-")[:max_length].strip("-")
 
 
+def _apply_clearable(target, payload, fields: tuple[str, ...]) -> None:
+    """Nullable fields: an explicit null clears, an omitted field is left alone.
+
+    Required columns keep the `is not None` check instead, so a null there is
+    ignored rather than sent to a NOT NULL column.
+    """
+    for field in fields:
+        if field in payload.model_fields_set:
+            setattr(target, field, getattr(payload, field))
+
+
 # ---------------------------------------------------------------------------
 # Groups
 # ---------------------------------------------------------------------------
@@ -134,14 +145,9 @@ async def update_group(
 
     if payload.name is not None:
         group.name = payload.name
-    if payload.description is not None:
-        group.description = payload.description
-    if payload.icon is not None:
-        group.icon = payload.icon
-    if payload.color is not None:
-        group.color = payload.color
     if payload.is_active is not None:
         group.is_active = payload.is_active
+    _apply_clearable(group, payload, ("description", "icon", "color"))
 
     await db.commit()
     await db.refresh(group)
@@ -300,22 +306,20 @@ async def update_category(
     """`code` is deliberately absent: it is the reference key."""
     row = await get_category(db, category_id)
 
-    if payload.parent_id is not None:
-        await _assert_parent_is_valid(
-            db, row.group_id, payload.parent_id, moving_id=row.id
-        )
+    # A null parent is a real instruction ("move to the root"), so it is told
+    # apart from an omitted field rather than skipped like the others.
+    if "parent_id" in payload.model_fields_set:
+        if payload.parent_id is not None:
+            await _assert_parent_is_valid(
+                db, row.group_id, payload.parent_id, moving_id=row.id
+            )
         row.parent_id = payload.parent_id
 
     if payload.name is not None:
         row.name = payload.name
-    if payload.description is not None:
-        row.description = payload.description
-    if payload.icon is not None:
-        row.icon = payload.icon
-    if payload.color is not None:
-        row.color = payload.color
     if payload.order_index is not None:
         row.order_index = payload.order_index
+    _apply_clearable(row, payload, ("description", "icon", "color"))
 
     await db.commit()
     await db.refresh(row)
