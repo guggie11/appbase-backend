@@ -323,3 +323,61 @@ async def test_seeding_creates_no_groups(test_db):
 
     after = len((await test_db.execute(select(CategoryGroup))).scalars().all())
     assert after == before, f"seeding added {after - before} group(s)"
+
+
+# ---------------------------------------------------------------------------
+# Field length (#103): SQLite ignores VARCHAR length, PostgreSQL raises -> 500.
+# These assert the value that would reach the column, not that SQLite took it.
+# ---------------------------------------------------------------------------
+
+CODE_MAX = Category.__table__.c.code.type.length
+
+
+@pytest.mark.asyncio
+async def test_code_derived_from_a_long_name_fits_the_column(test_db):
+    group = await _group(test_db, code="long-name")
+    item = await service.create_category(
+        test_db, CreateCategoryRequest(group_id=group.id, name="a" * 150)
+    )
+    assert len(item.code) <= CODE_MAX
+
+
+@pytest.mark.asyncio
+async def test_truncated_code_does_not_end_with_a_hyphen(test_db):
+    group = await _group(test_db, code="cut-hyphen")
+    # Character 100 is the space between words: a naive cut leaves "...-".
+    name = "a" * 99 + " " + "b" * 50
+    item = await service.create_category(
+        test_db, CreateCategoryRequest(group_id=group.id, name=name)
+    )
+    assert not item.code.endswith("-")
+
+
+@pytest.mark.asyncio
+async def test_group_code_derived_from_a_long_name_fits_the_column(test_db):
+    group = await service.create_group(
+        test_db, CreateCategoryGroupRequest(name="g" * 100)
+    )
+    assert len(group.code) <= CategoryGroup.__table__.c.code.type.length
+
+
+@pytest.mark.parametrize(
+    "model, field",
+    [(Category, "icon"), (Category, "color"), (CategoryGroup, "icon"), (CategoryGroup, "color")],
+)
+def test_request_schemas_reject_values_longer_than_the_column(model, field):
+    """Every free-text field must be bounded by its column, or Postgres 500s."""
+    from pydantic import ValidationError
+
+    limit = model.__table__.c[field].type.length
+    too_long = "x" * (limit + 1)
+    if model is Category:
+        with pytest.raises(ValidationError):
+            CreateCategoryRequest(group_id=uuid.uuid4(), name="n", **{field: too_long})
+        with pytest.raises(ValidationError):
+            UpdateCategoryRequest(**{field: too_long})
+    else:
+        with pytest.raises(ValidationError):
+            CreateCategoryGroupRequest(name="n", **{field: too_long})
+        with pytest.raises(ValidationError):
+            UpdateCategoryGroupRequest(**{field: too_long})

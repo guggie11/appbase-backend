@@ -31,15 +31,15 @@ class CreateCategoryGroupRequest(BaseModel):
     # Derived from the name when omitted.
     code: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=300)
-    icon: str | None = None
-    color: str | None = None
+    icon: str | None = Field(default=None, max_length=100)
+    color: str | None = Field(default=None, max_length=20)
 
 
 class UpdateCategoryGroupRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=300)
-    icon: str | None = None
-    color: str | None = None
+    icon: str | None = Field(default=None, max_length=100)
+    color: str | None = Field(default=None, max_length=20)
     is_active: bool | None = None
 
 
@@ -72,8 +72,8 @@ class CreateCategoryRequest(BaseModel):
     code: str | None = Field(default=None, max_length=100)
     parent_id: uuid.UUID | None = None
     description: str | None = Field(default=None, max_length=300)
-    icon: str | None = None
-    color: str | None = None
+    icon: str | None = Field(default=None, max_length=100)
+    color: str | None = Field(default=None, max_length=20)
     order_index: int = 0
 
 
@@ -81,8 +81,8 @@ class UpdateCategoryRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     parent_id: uuid.UUID | None = None
     description: str | None = Field(default=None, max_length=300)
-    icon: str | None = None
-    color: str | None = None
+    icon: str | None = Field(default=None, max_length=100)
+    color: str | None = Field(default=None, max_length=20)
     order_index: int | None = None
 
 

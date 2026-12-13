@@ -20,10 +20,15 @@ from app.schemas.category import (
     UpdateCategoryRequest,
 )
 
+# Column widths; a longer slug is a 500 on PostgreSQL.
+CODE_MAX_LENGTH = Category.__table__.c.code.type.length
+GROUP_CODE_MAX_LENGTH = CategoryGroup.__table__.c.code.type.length
 
-def _slugify(value: str) -> str:
+
+def _slugify(value: str, max_length: int) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower().strip())
-    return slug.strip("-")
+    # Cut before the final strip so a cut at a word break leaves no "-".
+    return slug.strip("-")[:max_length].strip("-")
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +91,7 @@ async def get_group_by_code(db: AsyncSession, code: str) -> CategoryGroup:
 async def create_group(
     db: AsyncSession, payload: CreateCategoryGroupRequest
 ) -> CategoryGroup:
-    code = _slugify(payload.code or payload.name)
+    code = _slugify(payload.code or payload.name, GROUP_CODE_MAX_LENGTH)
     if not code:
         raise AppException(
             code="VALIDATION_ERROR",
@@ -248,7 +253,7 @@ async def create_category(
 ) -> Category:
     await get_group(db, payload.group_id)
 
-    code = _slugify(payload.code or payload.name)
+    code = _slugify(payload.code or payload.name, CODE_MAX_LENGTH)
     if not code:
         raise AppException(
             code="VALIDATION_ERROR", message="Code tidak boleh kosong", status_code=400
