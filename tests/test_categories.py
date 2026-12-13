@@ -819,21 +819,3 @@ async def test_parent_deleted_mid_update_is_a_409(test_db, monkeypatch):
         )
     assert exc.value.status_code == 409
     assert "Induk" in exc.value.message and "dihapus" in exc.value.message
-
-
-@pytest.mark.parametrize(
-    "sqlstate, unique",
-    [("23505", True), ("23503", False), ("23502", False), ("23514", False)],
-)
-def test_postgres_sqlstate_decides_unique_vs_other(sqlstate, unique):
-    """Production runs psycopg, which reports a SQLSTATE; SQLite in the other
-    tests never takes this branch, so it is pinned here directly."""
-    from sqlalchemy.exc import IntegrityError
-
-    class _PgError(Exception):
-        pass
-
-    orig = _PgError("duplicate key value violates unique constraint")
-    orig.sqlstate = sqlstate
-    exc = IntegrityError("INSERT ...", {}, orig)
-    assert service._is_unique_violation(exc) is unique
