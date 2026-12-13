@@ -159,6 +159,27 @@ CASES = [
     ("auth", "login", auth_login),
 ]
 IDS = [c[2].__name__ for c in CASES]
+# The table each write changes. A lost audit rolls the session back, so the
+# write must be committed BEFORE the audit; checked from a separate session.
+WRITES = {
+    "users_create": "users", "users_update": "users", "users_delete": "users",
+    "users_status": "users", "users_bulk_status": "users", "users_bulk_roles": "user_roles",
+    "users_import": "users", "roles_create": "roles", "roles_update": "roles",
+    "roles_duplicate": "roles", "roles_delete": "roles", "menus_create": "menus",
+    "menus_update": "menus", "menus_delete": "menus", "menus_reorder": "menus",
+    "auth_login": "refresh_tokens",
+}
+
+
+async def _committed(table):
+    """Every committed row of `table`, as seen by another connection."""
+    from sqlalchemy import text
+
+    from tests.conftest import TestSessionLocal
+
+    async with TestSessionLocal() as other:
+        rows = (await other.execute(text(f"SELECT * FROM {table}"))).all()
+    return sorted(repr(tuple(r)) for r in rows)
 ROUTERS = [
     "app.api.v1.users.router",
     "app.api.v1.roles.router",
@@ -198,9 +219,13 @@ async def test_a_lost_audit_entry_is_logged_and_the_write_stands(
                             raising=False)
     caplog.set_level("ERROR")
 
+    table = WRITES[case.__name__]
+    before = await _committed(table)
     res = await send()
 
     assert 200 <= res.status_code < 300, res.text
+    # The write itself survived the audit's rollback -- not just the 2xx.
+    assert await _committed(table) != before, f"{case.__name__}: 2xx but nothing committed"
     lost = [r.getMessage() for r in caplog.records
             if r.levelname == "ERROR" and "audit entry lost" in r.getMessage()]
     assert lost, f"{case.__name__}: the lost audit entry left no log record"
