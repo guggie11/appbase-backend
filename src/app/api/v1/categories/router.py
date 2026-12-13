@@ -151,7 +151,7 @@ async def create_category(
     row = await service.create_category(db, payload)
     await audit_after_commit(
         db, user_id=current_user.get("sub"), action="create",
-        module="categorys", entity_id=str(row.id), request=request,
+        module="categories", entity_id=str(row.id), request=request,
         refresh=(row,),
     )
     return SuccessResponse(data=row)
@@ -170,7 +170,7 @@ async def deprecate_category(
     row = await service.deprecate_category(db, category_id, payload.reason)
     await audit_after_commit(
         db, user_id=current_user.get("sub"), action="deprecate",
-        module="categorys", entity_id=str(category_id), request=request,
+        module="categories", entity_id=str(category_id), request=request,
         refresh=(row,),
     )
     return SuccessResponse(data=row)
@@ -188,7 +188,7 @@ async def restore_category(
     row = await service.restore_category(db, category_id)
     await audit_after_commit(
         db, user_id=current_user.get("sub"), action="restore",
-        module="categorys", entity_id=str(category_id), request=request,
+        module="categories", entity_id=str(category_id), request=request,
         refresh=(row,),
     )
     return SuccessResponse(data=row)
@@ -214,7 +214,7 @@ async def update_category(
     row = await service.update_category(db, category_id, payload)
     await audit_after_commit(
         db, user_id=current_user.get("sub"), action="update",
-        module="categorys", entity_id=str(category_id), request=request,
+        module="categories", entity_id=str(category_id), request=request,
         refresh=(row,),
     )
     return SuccessResponse(data=row)
@@ -230,6 +230,6 @@ async def delete_category(
     await service.delete_category(db, category_id)
     await audit_after_commit(
         db, user_id=current_user.get("sub"), action="delete",
-        module="categorys", entity_id=str(category_id), request=request,
+        module="categories", entity_id=str(category_id), request=request,
     )
     return SuccessResponse(data={"deleted": True})
