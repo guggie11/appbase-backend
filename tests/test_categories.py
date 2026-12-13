@@ -381,3 +381,101 @@ def test_request_schemas_reject_values_longer_than_the_column(model, field):
             CreateCategoryGroupRequest(name="n", **{field: too_long})
         with pytest.raises(ValidationError):
             UpdateCategoryGroupRequest(**{field: too_long})
+
+
+# ---------------------------------------------------------------------------
+# Clearing fields (#104): "sent as null" must differ from "not sent".
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sending_parent_id_null_moves_the_item_to_the_root(test_db):
+    group = await _group(test_db, code="to-root")
+    parent = await _item(test_db, group, "parent")
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+
+    moved = await service.update_category(
+        test_db, child.id, UpdateCategoryRequest(parent_id=None)
+    )
+    assert moved.parent_id is None
+
+
+@pytest.mark.asyncio
+async def test_omitting_parent_id_leaves_it_unchanged(test_db):
+    group = await _group(test_db, code="keep-parent")
+    parent = await _item(test_db, group, "parent")
+    child = await _item(test_db, group, "child", parent_id=parent.id)
+
+    renamed = await service.update_category(
+        test_db, child.id, UpdateCategoryRequest(name="Renamed")
+    )
+    assert renamed.parent_id == parent.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["description", "icon", "color"])
+async def test_optional_category_fields_can_be_cleared(test_db, field):
+    group = await _group(test_db, code=f"clear-item-{field}")
+    item = await _item(test_db, group, "item")
+    filled = await service.update_category(
+        test_db, item.id, UpdateCategoryRequest(**{field: "x"})
+    )
+    assert getattr(filled, field) == "x"  # else "cleared" proves nothing
+
+    cleared = await service.update_category(
+        test_db, item.id, UpdateCategoryRequest(**{field: None})
+    )
+    assert getattr(cleared, field) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["description", "icon", "color"])
+async def test_optional_group_fields_can_be_cleared(test_db, field):
+    group = await _group(test_db, code=f"clear-group-{field}")
+    filled = await service.update_group(
+        test_db, group.id, UpdateCategoryGroupRequest(**{field: "x"})
+    )
+    assert getattr(filled, field) == "x"  # else "cleared" proves nothing
+
+    cleared = await service.update_group(
+        test_db, group.id, UpdateCategoryGroupRequest(**{field: None})
+    )
+    assert getattr(cleared, field) is None
+
+
+@pytest.mark.asyncio
+async def test_null_for_a_required_field_is_ignored_not_a_500(test_db):
+    """name/order_index/is_active are NOT NULL: a null must not reach the column."""
+    group = await _group(test_db, code="null-required")
+    item = await _item(test_db, group, "item", name="Keep Me")
+
+    row = await service.update_category(
+        test_db, item.id, UpdateCategoryRequest(name=None, order_index=None)
+    )
+    assert row.name == "Keep Me"
+    assert row.order_index == 0
+
+    g = await service.update_group(
+        test_db, group.id, UpdateCategoryGroupRequest(name=None, is_active=None)
+    )
+    assert g.name and g.is_active is True
+
+
+@pytest.mark.asyncio
+async def test_fields_not_sent_are_left_alone(test_db):
+    """The other half of #104: clearing must not spread to omitted fields."""
+    group = await _group(test_db, code="untouched")
+    await service.update_group(
+        test_db, group.id,
+        UpdateCategoryGroupRequest(description="d", icon="i", color="c"),
+    )
+    item = await _item(test_db, group, "item")
+    await service.update_category(
+        test_db, item.id, UpdateCategoryRequest(description="d", icon="i", color="c")
+    )
+
+    g = await service.update_group(test_db, group.id, UpdateCategoryGroupRequest(name="G"))
+    row = await service.update_category(test_db, item.id, UpdateCategoryRequest(name="R"))
+
+    assert (g.description, g.icon, g.color) == ("d", "i", "c")
+    assert (row.description, row.icon, row.color) == ("d", "i", "c")
