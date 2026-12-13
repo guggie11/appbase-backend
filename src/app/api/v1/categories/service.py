@@ -4,6 +4,7 @@ The interesting parts are the refusals: an immutable code, a parent that must
 share the group, a cycle, a deprecation without a reason. Each exists because
 the alternative corrupts reference data quietly.
 """
+import logging
 import re
 import uuid
 
@@ -11,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.category import Category, CategoryGroup
 from app.schemas.category import (
@@ -20,10 +22,53 @@ from app.schemas.category import (
     UpdateCategoryRequest,
 )
 
+logger = logging.getLogger(__name__)
 
-def _slugify(value: str) -> str:
+# Column widths; a longer slug is a 500 on PostgreSQL.
+CODE_MAX_LENGTH = Category.__table__.c.code.type.length
+GROUP_CODE_MAX_LENGTH = CategoryGroup.__table__.c.code.type.length
+
+
+def _slugify(value: str, max_length: int) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", value.lower().strip())
-    return slug.strip("-")
+    # Cut before the final strip so a cut at a word break leaves no "-".
+    return slug.strip("-")[:max_length].strip("-")
+
+
+def _apply_clearable(target, payload, fields: tuple[str, ...]) -> None:
+    """Nullable fields: an explicit null clears, an omitted field is left alone.
+
+    Required columns keep the `is not None` check instead, so a null there is
+    ignored rather than sent to a NOT NULL column.
+    """
+    for field in fields:
+        if field in payload.model_fields_set:
+            setattr(target, field, getattr(payload, field))
+
+
+async def _commit_or_conflict(
+    db: AsyncSession,
+    *,
+    duplicate: str,
+    missing: str = "Data terkait berubah saat menyimpan; muat ulang lalu coba lagi",
+) -> None:
+    """Commit a new row whose code and references were checked a moment ago.
+
+    The SELECTs above are a fast path for a clear message, not a guarantee:
+    another request can insert the same code, or delete the group or parent,
+    in between. The database decides, and the loser gets a 409 that says
+    which race it lost instead of a 500.
+    """
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # The transaction is aborted; without a rollback the session is
+        # unusable for whatever the caller does next.
+        await db.rollback()
+        # The client gets a clean answer; the server keeps the real error.
+        logger.warning("create lost a race: %s", exc.orig, exc_info=True)
+        message = duplicate if is_unique_violation(exc) else missing
+        raise AppException(code="CONFLICT", message=message, status_code=409) from None
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +131,7 @@ async def get_group_by_code(db: AsyncSession, code: str) -> CategoryGroup:
 async def create_group(
     db: AsyncSession, payload: CreateCategoryGroupRequest
 ) -> CategoryGroup:
-    code = _slugify(payload.code or payload.name)
+    code = _slugify(payload.code or payload.name, GROUP_CODE_MAX_LENGTH)
     if not code:
         raise AppException(
             code="VALIDATION_ERROR",
@@ -115,7 +160,7 @@ async def create_group(
         is_active=True,
     )
     db.add(group)
-    await db.commit()
+    await _commit_or_conflict(db, duplicate=f"Code '{code}' sudah dipakai group lain")
     await db.refresh(group)
     group.category_count = 0
     return group
@@ -129,14 +174,9 @@ async def update_group(
 
     if payload.name is not None:
         group.name = payload.name
-    if payload.description is not None:
-        group.description = payload.description
-    if payload.icon is not None:
-        group.icon = payload.icon
-    if payload.color is not None:
-        group.color = payload.color
     if payload.is_active is not None:
         group.is_active = payload.is_active
+    _apply_clearable(group, payload, ("description", "icon", "color"))
 
     await db.commit()
     await db.refresh(group)
@@ -248,7 +288,7 @@ async def create_category(
 ) -> Category:
     await get_group(db, payload.group_id)
 
-    code = _slugify(payload.code or payload.name)
+    code = _slugify(payload.code or payload.name, CODE_MAX_LENGTH)
     if not code:
         raise AppException(
             code="VALIDATION_ERROR", message="Code tidak boleh kosong", status_code=400
@@ -284,7 +324,11 @@ async def create_category(
         status="active",
     )
     db.add(row)
-    await db.commit()
+    await _commit_or_conflict(
+        db,
+        duplicate=f"Code '{code}' sudah dipakai di group ini",
+        missing="Group atau induk yang dipilih sudah dihapus; muat ulang lalu coba lagi",
+    )
     await db.refresh(row)
     return row
 
@@ -295,24 +339,27 @@ async def update_category(
     """`code` is deliberately absent: it is the reference key."""
     row = await get_category(db, category_id)
 
-    if payload.parent_id is not None:
-        await _assert_parent_is_valid(
-            db, row.group_id, payload.parent_id, moving_id=row.id
-        )
+    # A null parent is a real instruction ("move to the root"), so it is told
+    # apart from an omitted field rather than skipped like the others.
+    if "parent_id" in payload.model_fields_set:
+        if payload.parent_id is not None:
+            await _assert_parent_is_valid(
+                db, row.group_id, payload.parent_id, moving_id=row.id
+            )
         row.parent_id = payload.parent_id
 
     if payload.name is not None:
         row.name = payload.name
-    if payload.description is not None:
-        row.description = payload.description
-    if payload.icon is not None:
-        row.icon = payload.icon
-    if payload.color is not None:
-        row.color = payload.color
     if payload.order_index is not None:
         row.order_index = payload.order_index
+    _apply_clearable(row, payload, ("description", "icon", "color"))
 
-    await db.commit()
+    # A parent validated above can still be deleted before this lands.
+    await _commit_or_conflict(
+        db,
+        duplicate="Code sudah dipakai di group ini",
+        missing="Induk yang dipilih sudah dihapus; muat ulang lalu coba lagi",
+    )
     await db.refresh(row)
     return row
 
@@ -391,6 +438,21 @@ async def deprecate_category(
 
 async def restore_category(db: AsyncSession, category_id: uuid.UUID) -> Category:
     row = await get_category(db, category_id)
+
+    # An active item under a deprecated ancestor would still be hidden from
+    # every picker, so the restore would look done while changing nothing.
+    by_id = await _rows_by_id(db, row.group_id)
+    blocker = _first_deprecated_ancestor(row, by_id)
+    if blocker is not None:
+        raise AppException(
+            code="CONFLICT",
+            message=(
+                f"Induk '{blocker.name}' masih deprecated; "
+                "pulihkan induknya lebih dulu"
+            ),
+            status_code=409,
+        )
+
     row.status = "active"
     row.deprecated_reason = None
     await db.commit()
@@ -424,14 +486,44 @@ async def get_group_tree(db: AsyncSession, group_id: uuid.UUID) -> list[Category
 async def list_by_group_code(db: AsyncSession, code: str) -> list[Category]:
     """What other features call. Deprecated items are excluded on purpose:
     a value that should no longer be chosen must not appear in a picker.
+
+    An inactive group yields an empty list rather than a 404: a 404 would break
+    the form of the feature using it, an empty picker just offers nothing. An
+    unknown code still raises 404, so a typo in a feature stays visible.
     """
     group = await get_group_by_code(db, code)
-    return list(
-        (
-            await db.execute(
-                select(Category)
-                .where(Category.group_id == group.id, Category.status == "active")
-                .order_by(Category.order_index, Category.name)
-            )
-        ).scalars().all()
-    )
+    if not group.is_active:
+        return []
+    # Deprecating a parent hides its whole subtree. This is decided here, at
+    # read time, rather than by writing "deprecated" onto every descendant:
+    # restoring the parent then brings back exactly what it hid, and a child
+    # deprecated for its own reason keeps that reason.
+    by_id = await _rows_by_id(db, group.id)
+    visible = [
+        row
+        for row in by_id.values()
+        if row.status == "active" and _first_deprecated_ancestor(row, by_id) is None
+    ]
+    return sorted(visible, key=lambda c: (c.order_index, c.name))
+
+
+async def _rows_by_id(db: AsyncSession, group_id: uuid.UUID) -> dict:
+    """Every item of one group in one query; parents are always in the same group."""
+    rows = (
+        await db.execute(select(Category).where(Category.group_id == group_id))
+    ).scalars().all()
+    return {row.id: row for row in rows}
+
+
+def _first_deprecated_ancestor(row: Category, by_id: dict) -> Category | None:
+    seen = {row.id}
+    parent_id = row.parent_id
+    while parent_id is not None and parent_id not in seen:
+        parent = by_id.get(parent_id)
+        if parent is None:
+            return None
+        if parent.status != "active":
+            return parent
+        seen.add(parent_id)
+        parent_id = parent.parent_id
+    return None

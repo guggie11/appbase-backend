@@ -13,3 +13,15 @@ AsyncSessionLocal: async_sessionmaker[AsyncSession] = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
+
+
+def is_unique_violation(exc) -> bool:
+    """A unique-constraint failure, as opposed to any other IntegrityError
+    (a foreign key to a row deleted meanwhile, NOT NULL, CHECK).
+
+    psycopg (production) exposes the SQLSTATE; SQLite (tests) only a message.
+    """
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is not None:
+        return sqlstate == "23505"
+    return "UNIQUE constraint failed" in str(exc.orig)

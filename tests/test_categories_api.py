@@ -290,3 +290,228 @@ async def test_group_code_cannot_be_changed_through_the_api(
     )
     res = await async_client.get(f"{PREFIX}/groups/{group_id}", headers=headers)
     assert res.json()["data"]["code"] == "region"
+
+
+@pytest.mark.asyncio
+async def test_patch_with_parent_id_null_moves_to_root_over_http(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#104 end to end: JSON null must survive parsing as "sent", not "omitted"."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-to-root@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Root Move", "code": "root-move"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+    parent = await async_client.post(
+        PREFIX + "/", json={"group_id": group_id, "name": "Parent"}, headers=headers,
+    )
+    child = await async_client.post(
+        PREFIX + "/",
+        json={"group_id": group_id, "name": "Child",
+              "parent_id": parent.json()["data"]["id"], "description": "temp"},
+        headers=headers,
+    )
+    child_id = child.json()["data"]["id"]
+
+    res = await async_client.patch(
+        f"{PREFIX}/{child_id}", json={"parent_id": None, "description": None},
+        headers=headers,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["data"]["parent_id"] is None
+    assert res.json()["data"]["description"] is None
+
+    # A rename that omits parent_id must not move the item back or elsewhere.
+    res = await async_client.patch(
+        f"{PREFIX}/{child_id}", json={"name": "Renamed"}, headers=headers,
+    )
+    assert res.json()["data"]["parent_id"] is None
+    assert res.json()["data"]["name"] == "Renamed"
+
+
+@pytest.mark.asyncio
+async def test_inactive_group_gives_pickers_an_empty_200(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#105 at the endpoint other features call: 200 + [], never 404 or items."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-inactive@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Seasonal", "code": "seasonal"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+    await async_client.post(
+        PREFIX + "/", json={"group_id": group_id, "name": "Summer"}, headers=headers,
+    )
+
+    off = await async_client.patch(
+        f"{PREFIX}/groups/{group_id}", json={"is_active": False}, headers=headers,
+    )
+    assert off.status_code == 200, off.text
+
+    res = await async_client.get(f"{PREFIX}/by-group/seasonal", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_deprecating_a_parent_empties_its_branch_in_pickers(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#106 at the endpoints: deprecate hides the branch, restore of a child
+    under it is a 409, restoring the parent brings the branch back."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-branch@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Regions", "code": "regions"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+
+    async def make(name, parent_id=None):
+        res = await async_client.post(
+            PREFIX + "/",
+            json={"group_id": group_id, "name": name, "parent_id": parent_id},
+            headers=headers,
+        )
+        return res.json()["data"]["id"]
+
+    java = await make("Java")
+    bandung = await make("Bandung", java)
+    await make("Bali")
+
+    async def picker():
+        res = await async_client.get(f"{PREFIX}/by-group/regions", headers=headers)
+        return sorted(c["name"] for c in res.json()["data"])
+
+    await async_client.post(f"{PREFIX}/{bandung}/deprecate",
+                            json={"reason": "merged"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{java}/deprecate",
+                            json={"reason": "split"}, headers=headers)
+    assert await picker() == ["Bali"]
+
+    refused = await async_client.post(f"{PREFIX}/{bandung}/restore", headers=headers)
+    assert refused.status_code == 409
+
+    await async_client.post(f"{PREFIX}/{java}/restore", headers=headers)
+    assert await picker() == ["Bali", "Java"]
+
+
+# ---------------------------------------------------------------------------
+# Audit failures (#107). The change is already committed when its audit entry
+# is written, so the response stays 200 (a 500 would make a client retry a
+# create that happened) -- but the failure must reach the log, never vanish.
+# ---------------------------------------------------------------------------
+
+
+async def _failing_log_action_db(db, **kwargs):
+    """A real database failure: an audit row that violates NOT NULL."""
+    from app.models.audit import AuditLog
+
+    db.add(AuditLog(id=uuid.uuid4(), action=kwargs["action"], module=None))
+    await db.flush()
+
+
+async def _failing_log_action_py(db, **kwargs):
+    raise RuntimeError("audit backend down")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_failing_log_action_db, _failing_log_action_py])
+async def test_a_failed_audit_is_logged_not_swallowed(
+    async_client, test_db, create_test_user, create_role, assign_role,
+    monkeypatch, caplog, failure,
+):
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, f"cat-audit-{failure.__name__}@example.com", ALL)
+    import app.core.audit as audit
+
+    monkeypatch.setattr(audit, "log_action", failure)
+    caplog.set_level("ERROR")
+
+    code = f"audit-{failure.__name__[-2:]}"
+    res = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Audit Probe", "code": code}, headers=headers,
+    )
+
+    # The change itself stands and the response describes it fully...
+    assert res.status_code == 201 or res.status_code == 200, res.text
+    assert res.json()["data"]["code"] == code
+    listed = await async_client.get(f"{PREFIX}/groups", headers=headers)
+    assert code in [g["code"] for g in listed.json()["data"]]
+    # ...and the lost audit entry is visible in the log, with what it was for.
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert errors, "audit failure produced no log record"
+    assert any("category-groups" in r.getMessage() and "create" in r.getMessage()
+               for r in errors)
+
+
+@pytest.mark.asyncio
+async def test_a_successful_mutation_still_writes_its_audit_row(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    from app.models.audit import AuditLog
+
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-audit-ok@example.com", ALL)
+    res = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Audited", "code": "audited"}, headers=headers,
+    )
+    gid = res.json()["data"]["id"]
+    # A separate session: an uncommitted audit row is visible in the request's
+    # own session but would be lost when it closes.
+    from tests.conftest import TestSessionLocal
+
+    async with TestSessionLocal() as other:
+        rows = (await other.execute(
+            select(AuditLog).where(AuditLog.entity_id == gid, AuditLog.action == "create")
+        )).scalars().all()
+    assert len(rows) == 1
+
+
+def test_no_audit_call_in_the_categories_router_is_wrapped_in_suppress():
+    import inspect
+
+    import app.api.v1.categories.router as router
+
+    assert "suppress(" not in inspect.getsource(router)
+
+
+# ---------------------------------------------------------------------------
+# Audit module name (#116): "categorys" froze into the audit log, so a filter
+# on "categories" found nothing. Every category mutation must say "categories".
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_category_mutations_are_audited_under_categories(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    from app.models.audit import AuditLog
+    from tests.conftest import TestSessionLocal
+
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-module@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Module Name", "code": "module-name"},
+        headers=headers,
+    )
+    gid = group.json()["data"]["id"]
+    item = await async_client.post(
+        PREFIX + "/", json={"group_id": gid, "name": "Probe"}, headers=headers,
+    )
+    iid = item.json()["data"]["id"]
+    await async_client.patch(f"{PREFIX}/{iid}", json={"name": "Probe 2"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{iid}/deprecate", json={"reason": "x"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{iid}/restore", headers=headers)
+    await async_client.delete(f"{PREFIX}/{iid}", headers=headers)
+
+    async with TestSessionLocal() as other:
+        rows = (await other.execute(
+            select(AuditLog.action, AuditLog.module).where(AuditLog.entity_id == iid)
+        )).all()
+    assert sorted(a for a, _ in rows) == ["create", "delete", "deprecate", "restore", "update"]
+    assert {m for _, m in rows} == {"categories"}
