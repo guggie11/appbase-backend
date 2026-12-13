@@ -478,3 +478,40 @@ def test_no_audit_call_in_the_categories_router_is_wrapped_in_suppress():
     import app.api.v1.categories.router as router
 
     assert "suppress(" not in inspect.getsource(router)
+
+
+# ---------------------------------------------------------------------------
+# Audit module name (#116): "categorys" froze into the audit log, so a filter
+# on "categories" found nothing. Every category mutation must say "categories".
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_category_mutations_are_audited_under_categories(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    from app.models.audit import AuditLog
+    from tests.conftest import TestSessionLocal
+
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-module@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Module Name", "code": "module-name"},
+        headers=headers,
+    )
+    gid = group.json()["data"]["id"]
+    item = await async_client.post(
+        PREFIX + "/", json={"group_id": gid, "name": "Probe"}, headers=headers,
+    )
+    iid = item.json()["data"]["id"]
+    await async_client.patch(f"{PREFIX}/{iid}", json={"name": "Probe 2"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{iid}/deprecate", json={"reason": "x"}, headers=headers)
+    await async_client.post(f"{PREFIX}/{iid}/restore", headers=headers)
+    await async_client.delete(f"{PREFIX}/{iid}", headers=headers)
+
+    async with TestSessionLocal() as other:
+        rows = (await other.execute(
+            select(AuditLog.action, AuditLog.module).where(AuditLog.entity_id == iid)
+        )).all()
+    assert sorted(a for a, _ in rows) == ["create", "delete", "deprecate", "restore", "update"]
+    assert {m for _, m in rows} == {"categories"}
