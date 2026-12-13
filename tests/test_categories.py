@@ -662,3 +662,178 @@ async def test_audit_helper_never_raises_even_when_recovery_fails(caplog):
     assert "audit entry lost" in messages
     # The failed recovery is reported too, not swallowed in its place.
     assert len([r for r in caplog.records if r.levelname == "ERROR"]) >= 2
+
+
+# ---------------------------------------------------------------------------
+# Losing the race on a unique code (#108). Two requests can both pass the
+# "code already used?" SELECT before either INSERTs. The loser then hits the
+# unique constraint, which must come back as 409, not a raw IntegrityError.
+# The race is reproduced by inserting the rival row between the check and
+# the insert.
+# ---------------------------------------------------------------------------
+
+
+async def _lose_the_race(test_db, monkeypatch, rival):
+    """Make the pre-check see nothing, then let a rival row land first."""
+    real_execute = test_db.execute
+    state = {"done": False}
+
+    async def execute(stmt, *a, **kw):
+        result = await real_execute(stmt, *a, **kw)
+        # Only the duplicate-code check: create_category looks up the group
+        # first, and blanking that one would be a 404, not a race.
+        sql = str(stmt)
+        if not state["done"] and "SELECT" in sql.upper() and ".code = " in sql:
+            state["done"] = True
+            test_db.add(rival())
+            await test_db.flush()
+
+            class _Empty:
+                def scalar_one_or_none(self):
+                    return None
+
+            return _Empty()
+        return result
+
+    monkeypatch.setattr(test_db, "execute", execute)
+
+
+@pytest.mark.asyncio
+async def test_group_code_race_is_a_409(test_db, monkeypatch):
+    await _lose_the_race(test_db, monkeypatch, lambda: CategoryGroup(
+        id=uuid.uuid4(), code="raced-group", name="First", is_system=False, is_active=True,
+    ))
+    with pytest.raises(AppException) as exc:
+        await service.create_group(
+            test_db, CreateCategoryGroupRequest(name="Second", code="raced-group")
+        )
+    assert exc.value.status_code == 409
+    assert "sudah dipakai" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_category_code_race_is_a_409(test_db, monkeypatch):
+    group = await _group(test_db, code="race-home")
+    await _lose_the_race(test_db, monkeypatch, lambda: Category(
+        id=uuid.uuid4(), group_id=group.id, code="raced", name="First",
+        status="active", order_index=0,
+    ))
+    with pytest.raises(AppException) as exc:
+        await service.create_category(
+            test_db, CreateCategoryRequest(group_id=group.id, name="Second", code="raced")
+        )
+    assert exc.value.status_code == 409
+    assert "sudah dipakai" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_after_losing_the_race_the_session_still_works(test_db, monkeypatch):
+    """A failed INSERT leaves the transaction aborted; the next call must work."""
+    await _lose_the_race(test_db, monkeypatch, lambda: CategoryGroup(
+        id=uuid.uuid4(), code="raced-again", name="First", is_system=False, is_active=True,
+    ))
+    with pytest.raises(AppException):
+        await service.create_group(
+            test_db, CreateCategoryGroupRequest(name="Second", code="raced-again")
+        )
+    monkeypatch.undo()
+    ok = await service.create_group(
+        test_db, CreateCategoryGroupRequest(name="Third", code="after-the-race")
+    )
+    assert ok.code == "after-the-race"
+
+
+@pytest.mark.asyncio
+async def test_group_deleted_mid_create_is_not_called_a_duplicate_code(test_db, monkeypatch):
+    """#108 review: a foreign-key failure at commit is a different race. The
+    group vanished; telling the client "code already used" sends it retrying
+    a code that is free."""
+    from sqlalchemy import text
+
+    group = await _group(test_db, code="vanishing")
+    real_execute = test_db.execute
+    state = {"done": False}
+
+    async def execute(stmt, *a, **kw):
+        result = await real_execute(stmt, *a, **kw)
+        sql = str(stmt)
+        if not state["done"] and "SELECT" in sql.upper() and ".code = " in sql:
+            state["done"] = True
+            await real_execute(
+                text("DELETE FROM category_groups WHERE id = :id"),
+                {"id": group.id.hex},
+            )
+        return result
+
+    monkeypatch.setattr(test_db, "execute", execute)
+    with pytest.raises(AppException) as exc:
+        await service.create_category(
+            test_db, CreateCategoryRequest(group_id=group.id, name="Orphan", code="orphan")
+        )
+    assert exc.value.status_code == 409
+    assert "sudah dipakai" not in exc.value.message
+    assert "dihapus" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_lost_race_is_logged(test_db, monkeypatch, caplog):
+    """The client gets a clean 409; the server keeps the original error."""
+    caplog.set_level("WARNING")
+    await _lose_the_race(test_db, monkeypatch, lambda: CategoryGroup(
+        id=uuid.uuid4(), code="logged-race", name="First", is_system=False, is_active=True,
+    ))
+    with pytest.raises(AppException):
+        await service.create_group(
+            test_db, CreateCategoryGroupRequest(name="Second", code="logged-race")
+        )
+    assert any(r.exc_info for r in caplog.records if r.levelname in ("WARNING", "ERROR"))
+
+
+@pytest.mark.asyncio
+async def test_parent_deleted_mid_update_is_a_409(test_db, monkeypatch):
+    """#108 review: update has the same check-then-write race on parent_id."""
+    from sqlalchemy import text
+
+    group = await _group(test_db, code="move-race")
+    new_parent = await _item(test_db, group, "new-parent")
+    item = await _item(test_db, group, "mover")
+    new_parent_id = new_parent.id
+    real_commit = test_db.commit
+    state = {"done": False}
+
+    async def commit():
+        if not state["done"]:
+            state["done"] = True
+            # The parent passed validation, then someone else deleted it.
+            await test_db.execute(text("PRAGMA foreign_keys=OFF"))
+            await test_db.execute(
+                text("DELETE FROM categories WHERE id = :id"), {"id": new_parent_id.hex}
+            )
+            await test_db.execute(text("PRAGMA foreign_keys=ON"))
+        return await real_commit()
+
+    monkeypatch.setattr(test_db, "commit", commit)
+    with pytest.raises(AppException) as exc:
+        await service.update_category(
+            test_db, item.id, UpdateCategoryRequest(parent_id=new_parent_id)
+        )
+    assert exc.value.status_code == 409
+    assert "Induk" in exc.value.message and "dihapus" in exc.value.message
+
+
+@pytest.mark.parametrize(
+    "sqlstate, unique",
+    [("23505", True), ("23503", False), ("23502", False), ("23514", False)],
+)
+def test_postgres_sqlstate_decides_unique_vs_other(sqlstate, unique):
+    """Production runs psycopg, which reports a SQLSTATE; SQLite in the other
+    tests never takes this branch, so it is pinned here directly."""
+    from sqlalchemy.exc import IntegrityError
+
+    class _PgError(Exception):
+        pass
+
+    orig = _PgError("duplicate key value violates unique constraint")
+    orig.sqlstate = sqlstate
+    exc = IntegrityError("INSERT ...", {}, orig)
+    assert service._is_unique_violation(exc) is unique

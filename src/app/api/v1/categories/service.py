@@ -4,6 +4,7 @@ The interesting parts are the refusals: an immutable code, a parent that must
 share the group, a cycle, a deprecation without a reason. Each exists because
 the alternative corrupts reference data quietly.
 """
+import logging
 import re
 import uuid
 
@@ -19,6 +20,8 @@ from app.schemas.category import (
     UpdateCategoryGroupRequest,
     UpdateCategoryRequest,
 )
+
+logger = logging.getLogger(__name__)
 
 # Column widths; a longer slug is a 500 on PostgreSQL.
 CODE_MAX_LENGTH = Category.__table__.c.code.type.length
@@ -40,6 +43,42 @@ def _apply_clearable(target, payload, fields: tuple[str, ...]) -> None:
     for field in fields:
         if field in payload.model_fields_set:
             setattr(target, field, getattr(payload, field))
+
+
+def _is_unique_violation(exc: IntegrityError) -> bool:
+    """Unique vs anything else (a foreign key to a row deleted meanwhile).
+
+    psycopg (production) exposes the SQLSTATE; SQLite (tests) only a message.
+    """
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is not None:
+        return sqlstate == "23505"
+    return "UNIQUE constraint failed" in str(exc.orig)
+
+
+async def _commit_or_conflict(
+    db: AsyncSession,
+    *,
+    duplicate: str,
+    missing: str = "Data terkait berubah saat menyimpan; muat ulang lalu coba lagi",
+) -> None:
+    """Commit a new row whose code and references were checked a moment ago.
+
+    The SELECTs above are a fast path for a clear message, not a guarantee:
+    another request can insert the same code, or delete the group or parent,
+    in between. The database decides, and the loser gets a 409 that says
+    which race it lost instead of a 500.
+    """
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # The transaction is aborted; without a rollback the session is
+        # unusable for whatever the caller does next.
+        await db.rollback()
+        # The client gets a clean answer; the server keeps the real error.
+        logger.warning("create lost a race: %s", exc.orig, exc_info=True)
+        message = duplicate if _is_unique_violation(exc) else missing
+        raise AppException(code="CONFLICT", message=message, status_code=409) from None
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +170,7 @@ async def create_group(
         is_active=True,
     )
     db.add(group)
-    await db.commit()
+    await _commit_or_conflict(db, duplicate=f"Code '{code}' sudah dipakai group lain")
     await db.refresh(group)
     group.category_count = 0
     return group
@@ -295,7 +334,11 @@ async def create_category(
         status="active",
     )
     db.add(row)
-    await db.commit()
+    await _commit_or_conflict(
+        db,
+        duplicate=f"Code '{code}' sudah dipakai di group ini",
+        missing="Group atau induk yang dipilih sudah dihapus; muat ulang lalu coba lagi",
+    )
     await db.refresh(row)
     return row
 
@@ -321,7 +364,12 @@ async def update_category(
         row.order_index = payload.order_index
     _apply_clearable(row, payload, ("description", "icon", "color"))
 
-    await db.commit()
+    # A parent validated above can still be deleted before this lands.
+    await _commit_or_conflict(
+        db,
+        duplicate="Code sudah dipakai di group ini",
+        missing="Induk yang dipilih sudah dihapus; muat ulang lalu coba lagi",
+    )
     await db.refresh(row)
     return row
 
