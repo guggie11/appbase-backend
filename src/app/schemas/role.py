@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.permission import PermissionResponse
 
@@ -29,12 +29,14 @@ class RoleWithPermissionsResponse(RoleResponse):
 
 
 class CreateRoleRequest(BaseModel):
-    name: str
+    # Bounded by roles.name (String(100)). The slug is bounded separately in
+    # the service: lowercasing can make it longer than the name.
+    name: str = Field(min_length=1, max_length=100)
     description: str | None = None
 
 
 class UpdateRoleRequest(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = None
     is_active: bool | None = None
 
