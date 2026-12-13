@@ -8,11 +8,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppException
 from app.models.rbac import Permission, Role, RolePermission, UserRole
 
+# The slug column's width. Bounding the name is not enough: some characters
+# grow when lowercased ("İ" -> "i" + U+0307), so a 100-character name could
+# still produce a 199-character slug and a 500 on PostgreSQL.
+SLUG_MAX_LENGTH = Role.__table__.c.slug.type.length
+
 
 def _slugify(name: str) -> str:
     slug = name.lower().strip()
     slug = re.sub(r"[^a-z0-9]+", "-", slug)
-    return slug.strip("-")
+    # Cut before the final strip so a cut at a word break leaves no "-".
+    return slug.strip("-")[:SLUG_MAX_LENGTH].strip("-")
 
 
 async def list_roles(
