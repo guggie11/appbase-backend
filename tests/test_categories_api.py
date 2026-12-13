@@ -329,3 +329,29 @@ async def test_patch_with_parent_id_null_moves_to_root_over_http(
     )
     assert res.json()["data"]["parent_id"] is None
     assert res.json()["data"]["name"] == "Renamed"
+
+
+@pytest.mark.asyncio
+async def test_inactive_group_gives_pickers_an_empty_200(
+    async_client, test_db, create_test_user, create_role, assign_role
+):
+    """#105 at the endpoint other features call: 200 + [], never 404 or items."""
+    headers = await _actor(async_client, test_db, create_test_user, create_role,
+                           assign_role, "cat-inactive@example.com", ALL)
+    group = await async_client.post(
+        f"{PREFIX}/groups", json={"name": "Seasonal", "code": "seasonal"},
+        headers=headers,
+    )
+    group_id = group.json()["data"]["id"]
+    await async_client.post(
+        PREFIX + "/", json={"group_id": group_id, "name": "Summer"}, headers=headers,
+    )
+
+    off = await async_client.patch(
+        f"{PREFIX}/groups/{group_id}", json={"is_active": False}, headers=headers,
+    )
+    assert off.status_code == 200, off.text
+
+    res = await async_client.get(f"{PREFIX}/by-group/seasonal", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["data"] == []

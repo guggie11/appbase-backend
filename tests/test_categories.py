@@ -479,3 +479,52 @@ async def test_fields_not_sent_are_left_alone(test_db):
 
     assert (g.description, g.icon, g.color) == ("d", "i", "c")
     assert (row.description, row.icon, row.color) == ("d", "i", "c")
+
+
+# ---------------------------------------------------------------------------
+# Inactive group (#105): switching a group off must empty every picker.
+# An empty list, not a 404: a 404 would break the form of the feature that
+# uses it, while an empty picker just offers nothing.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inactive_group_offers_nothing_to_pickers(test_db):
+    group = await _group(test_db, code="switched-off")
+    await _item(test_db, group, "one")
+    await _item(test_db, group, "two")
+    assert len(await service.list_by_group_code(test_db, "switched-off")) == 2
+
+    await service.update_group(
+        test_db, group.id, UpdateCategoryGroupRequest(is_active=False)
+    )
+    assert await service.list_by_group_code(test_db, "switched-off") == []
+
+
+@pytest.mark.asyncio
+async def test_reactivated_group_offers_its_items_again(test_db):
+    group = await _group(test_db, code="switched-back")
+    await _item(test_db, group, "one")
+    await service.update_group(test_db, group.id, UpdateCategoryGroupRequest(is_active=False))
+    await service.update_group(test_db, group.id, UpdateCategoryGroupRequest(is_active=True))
+
+    assert [c.code for c in await service.list_by_group_code(test_db, "switched-back")] == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_group_code_is_still_not_found(test_db):
+    """A typo in a feature's group code must stay loud, not become an empty picker."""
+    with pytest.raises(AppException) as exc:
+        await service.list_by_group_code(test_db, "no-such-group")
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_inactive_group_items_stay_visible_to_admins(test_db):
+    """Switching a group off hides it from pickers, not from the management tree."""
+    group = await _group(test_db, code="admin-still-sees")
+    await _item(test_db, group, "kept")
+    await service.update_group(test_db, group.id, UpdateCategoryGroupRequest(is_active=False))
+
+    tree = await service.get_group_tree(test_db, group.id)
+    assert [c.code for c in tree] == ["kept"]

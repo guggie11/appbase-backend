@@ -433,8 +433,14 @@ async def get_group_tree(db: AsyncSession, group_id: uuid.UUID) -> list[Category
 async def list_by_group_code(db: AsyncSession, code: str) -> list[Category]:
     """What other features call. Deprecated items are excluded on purpose:
     a value that should no longer be chosen must not appear in a picker.
+
+    An inactive group yields an empty list rather than a 404: a 404 would break
+    the form of the feature using it, an empty picker just offers nothing. An
+    unknown code still raises 404, so a typo in a feature stays visible.
     """
     group = await get_group_by_code(db, code)
+    if not group.is_active:
+        return []
     return list(
         (
             await db.execute(
