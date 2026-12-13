@@ -1,5 +1,4 @@
 """Roles API router."""
-import contextlib
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -7,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.roles import service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.schemas.common import PaginatedResponse, SuccessResponse
 from app.schemas.permission import PermissionResponse
 from app.schemas.role import (
@@ -55,10 +54,9 @@ async def create_role(
     current_user: dict = Depends(require_permission("roles.create")),
 ):
     role = await service.create_role(db, name=body.name, description=body.description)
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="create", module="roles", entity_id=str(role.id), new_value={"name": role.name}, request=request)
-        await db.commit()
-    return SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil dibuat")
+    response = SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil dibuat")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="create", module="roles", entity_id=str(role.id), new_value={"name": role.name}, request=request)
+    return response
 
 
 @router.put("/{role_id}", response_model=SuccessResponse[RoleResponse])
@@ -72,10 +70,9 @@ async def update_role(
     role = await service.update_role(
         db, role_id, name=body.name, description=body.description, is_active=body.is_active
     )
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="update", module="roles", entity_id=str(role_id), new_value={"name": body.name, "is_active": body.is_active}, request=request)
-        await db.commit()
-    return SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil diperbarui")
+    response = SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil diperbarui")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="update", module="roles", entity_id=str(role_id), new_value={"name": body.name, "is_active": body.is_active}, request=request)
+    return response
 
 
 @router.post("/{role_id}/duplicate", response_model=SuccessResponse[RoleResponse])
@@ -87,10 +84,9 @@ async def duplicate_role(
     current_user: dict = Depends(require_permission("roles.create")),
 ):
     role = await service.duplicate_role(db, role_id, name=body.name)
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="create", module="roles", entity_id=str(role.id), new_value={"name": role.name, "duplicated_from": str(role_id)}, request=request)
-        await db.commit()
-    return SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil diduplikasi")
+    response = SuccessResponse(data=RoleResponse.model_validate(role), message="Role berhasil diduplikasi")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="create", module="roles", entity_id=str(role.id), new_value={"name": role.name, "duplicated_from": str(role_id)}, request=request)
+    return response
 
 
 @router.delete("/{role_id}", response_model=SuccessResponse[None])
@@ -101,10 +97,9 @@ async def delete_role(
     current_user: dict = Depends(require_permission("roles.delete")),
 ):
     await service.delete_role(db, role_id)
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="delete", module="roles", entity_id=str(role_id), request=request)
-        await db.commit()
-    return SuccessResponse(data=None, message="Role berhasil dihapus")
+    response = SuccessResponse(data=None, message="Role berhasil dihapus")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="delete", module="roles", entity_id=str(role_id), request=request)
+    return response
 
 
 @router.get("/{role_id}/permissions", response_model=SuccessResponse[list[PermissionResponse]])

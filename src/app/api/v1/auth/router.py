@@ -12,7 +12,7 @@ from app.api.deps import get_current_user, get_db
 from app.api.v1.auth import email as email_service
 from app.api.v1.auth import oauth as oauth_service
 from app.api.v1.auth import service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.core.redis import redis_client
 from app.models.token import RefreshToken
 from app.schemas.auth import (
@@ -65,9 +65,10 @@ async def login(
     )
 
     # Audit: login success
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=user.id, action="login", module="auth", entity_id=str(user.id), request=request)
-        await db.commit()
+    # Read the user before the audit: a lost audit entry rolls the session
+    # back, which expires it.
+    brief = UserBriefResponse.model_validate(user)
+    await audit_after_commit(db, user_id=brief.id, action="login", module="auth", entity_id=str(brief.id), request=request)
 
     # Set cookies
     csrf_token = str(uuid.uuid4())
@@ -90,7 +91,7 @@ async def login(
         data=TokenResponse(
             access_token=access_token,
             token_type="bearer",
-            user=UserBriefResponse.model_validate(user),
+            user=brief,
         ),
         message="Login berhasil",
     )

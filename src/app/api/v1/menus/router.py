@@ -1,7 +1,6 @@
 """Menu management router — S-055 CRUD + S-056 Dynamic menu."""
 from __future__ import annotations
 
-import contextlib
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -9,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, require_permission
 from app.api.v1.menus import service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.core.exceptions import AppException
 from app.schemas.menu import (
     AssignMenuRolesRequest,
@@ -141,10 +140,9 @@ async def create_menu(
         role_ids=body.role_ids,
         required_permission=body.required_permission,
     )
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="create", module="menus", entity_id=str(menu.id), new_value={"label": menu.label}, request=request)
-        await db.commit()
-    return {"data": menu_to_response(menu), "message": "Menu berhasil dibuat"}
+    response = {"data": menu_to_response(menu), "message": "Menu berhasil dibuat"}
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="create", module="menus", entity_id=str(menu.id), new_value={"label": menu.label}, request=request)
+    return response
 
 
 @router.put("/reorder", summary="Atomically reorder one sibling group")
@@ -157,21 +155,20 @@ async def reorder_menus(
     menus = await service.reorder_siblings(
         db, parent_id=body.parent_id, menu_ids=body.menu_ids
     )
-    with contextlib.suppress(Exception):
-        await log_action(
-            db,
-            user_id=current_user.get("sub"),
-            action="reorder",
-            module="menus",
-            entity_id=str(body.parent_id) if body.parent_id else None,
-            new_value={"menu_ids": [str(m) for m in body.menu_ids]},
-            request=request,
-        )
-        await db.commit()
-    return {
+    response = {
         "data": [menu_to_response(m) for m in menus],
         "message": "Urutan menu berhasil diperbarui",
     }
+    await audit_after_commit(
+        db,
+        user_id=current_user.get("sub"),
+        action="reorder",
+        module="menus",
+        entity_id=str(body.parent_id) if body.parent_id else None,
+        new_value={"menu_ids": [str(m) for m in body.menu_ids]},
+        request=request,
+    )
+    return response
 
 
 @router.put("/{menu_id}", summary="Update menu")
@@ -194,10 +191,9 @@ async def update_menu(
         role_ids=body.role_ids,
         required_permission=body.required_permission,
     )
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="update", module="menus", entity_id=str(menu_id), new_value={"label": body.label}, request=request)
-        await db.commit()
-    return {"data": menu_to_response(menu), "message": "Menu berhasil diperbarui"}
+    response = {"data": menu_to_response(menu), "message": "Menu berhasil diperbarui"}
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="update", module="menus", entity_id=str(menu_id), new_value={"label": body.label}, request=request)
+    return response
 
 
 @router.delete("/{menu_id}", summary="Delete menu (cascade children)", status_code=200)
@@ -208,10 +204,9 @@ async def delete_menu(
     current_user: dict = Depends(require_permission("menu.delete")),
 ):
     await service.delete_menu(db, menu_id)
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="delete", module="menus", entity_id=str(menu_id), request=request)
-        await db.commit()
-    return {"data": None, "message": "Menu berhasil dihapus"}
+    response = {"data": None, "message": "Menu berhasil dihapus"}
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="delete", module="menus", entity_id=str(menu_id), request=request)
+    return response
 
 
 @router.put("/{menu_id}/order", summary="Update menu order_index")
