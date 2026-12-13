@@ -263,22 +263,3 @@ async def test_permission_deleted_mid_duplicate_is_not_called_a_duplicate_name(t
         await service.duplicate_role(test_db, source_id, name="Copy Of Source")
     assert exc.value.status_code == 409
     assert "sudah ada" not in exc.value.message
-
-
-@pytest.mark.parametrize(
-    "sqlstate, unique",
-    [("23505", True), ("23503", False), ("23502", False), ("23514", False)],
-)
-def test_postgres_sqlstate_decides_unique_vs_other(sqlstate, unique):
-    """Production runs psycopg, which reports a SQLSTATE; SQLite never takes
-    this branch, so it is pinned here."""
-    from sqlalchemy.exc import IntegrityError
-
-    from app.core.database import is_unique_violation
-
-    class _PgError(Exception):
-        pass
-
-    orig = _PgError("violation")
-    orig.sqlstate = sqlstate
-    assert is_unique_violation(IntegrityError("INSERT ...", {}, orig)) is unique

@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.database import is_unique_violation
 from app.core.exceptions import AppException
 from app.models.category import Category, CategoryGroup
 from app.schemas.category import (
@@ -45,17 +46,6 @@ def _apply_clearable(target, payload, fields: tuple[str, ...]) -> None:
             setattr(target, field, getattr(payload, field))
 
 
-def _is_unique_violation(exc: IntegrityError) -> bool:
-    """Unique vs anything else (a foreign key to a row deleted meanwhile).
-
-    psycopg (production) exposes the SQLSTATE; SQLite (tests) only a message.
-    """
-    sqlstate = getattr(exc.orig, "sqlstate", None)
-    if sqlstate is not None:
-        return sqlstate == "23505"
-    return "UNIQUE constraint failed" in str(exc.orig)
-
-
 async def _commit_or_conflict(
     db: AsyncSession,
     *,
@@ -77,7 +67,7 @@ async def _commit_or_conflict(
         await db.rollback()
         # The client gets a clean answer; the server keeps the real error.
         logger.warning("create lost a race: %s", exc.orig, exc_info=True)
-        message = duplicate if _is_unique_violation(exc) else missing
+        message = duplicate if is_unique_violation(exc) else missing
         raise AppException(code="CONFLICT", message=message, status_code=409) from None
 
 
