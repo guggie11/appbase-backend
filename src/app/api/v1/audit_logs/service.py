@@ -80,3 +80,13 @@ async def list_audit_logs(
         })
 
     return items, total
+
+
+async def list_modules(db: AsyncSession) -> list[str]:
+    """Every module the audit table holds, once each, sorted.
+
+    Read from the data rather than a fixed list: a fixed list went stale
+    (frontend #89) and every generated module would make it stale again.
+    """
+    rows = await db.execute(select(AuditLog.module).distinct().order_by(AuditLog.module))
+    return [m for m in rows.scalars() if m]
