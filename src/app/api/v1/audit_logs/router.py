@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db, require_permission
 from app.api.v1.audit_logs import service
 from app.schemas.audit_log import AuditLogResponse
-from app.schemas.common import PaginatedResponse
+from app.schemas.common import PaginatedResponse, SuccessResponse
 
 router = APIRouter(prefix="/audit-logs", tags=["audit-logs"])
 
@@ -37,3 +37,12 @@ async def list_audit_logs(
     )
     data = [AuditLogResponse(**item) for item in items]
     return PaginatedResponse(data=data, total=total, page=page, per_page=per_page, message="Berhasil")
+
+
+@router.get("/modules", response_model=SuccessResponse[list[str]])
+async def list_audit_modules(
+    db: AsyncSession = Depends(get_db),
+    _: dict = Depends(require_permission("audit.read")),
+):
+    """Modules that have audit entries -- feeds the Audit Logs filter."""
+    return SuccessResponse(data=await service.list_modules(db), message="Berhasil")
