@@ -13,7 +13,7 @@ from starlette.responses import StreamingResponse
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.users import bulk, service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.core.exceptions import AppException
 from app.models.rbac import UserRole
 from app.models.user import User
@@ -113,10 +113,11 @@ async def create_user(
         from app.api.v1.auth.email import send_invitation_email
         await send_invitation_email(user.email, raw_token)
 
-    with contextlib.suppress(Exception):
-        actor_id = current_user.get("sub")
-        await log_action(db, user_id=actor_id, action="create", module="users", entity_id=str(user.id), new_value={"name": user.name, "email": user.email}, request=request)
-        await db.commit()
+    # Read everything from `user` before the audit: a lost audit entry rolls
+    # the session back, which expires it.
+    response = _user_success(user, "User berhasil dibuat")
+    note = f"{user.name} ({user.email}) telah ditambahkan"
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="create", module="users", entity_id=str(user.id), new_value={"name": user.name, "email": user.email}, request=request)
 
     # Auto-create notification for the admin who created the user
     with contextlib.suppress(Exception):
@@ -127,12 +128,12 @@ async def create_user(
                 db,
                 user_id=uuid.UUID(actor_id),
                 title="User baru dibuat",
-                message=f"{user.name} ({user.email}) telah ditambahkan",
+                message=note,
                 type="success",
                 link="/users",
             )
 
-    return _user_success(user, "User berhasil dibuat")
+    return response
 
 
 @router.post("/bulk/roles", response_model=SuccessResponse[dict])
@@ -149,10 +150,9 @@ async def bulk_roles(
         role_ids=body.role_ids,
         action=body.action,
     )
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="update", module="users", new_value={"bulk": "roles", "action": body.action, "count": result["updated"]}, request=request)
-        await db.commit()
-    return SuccessResponse(data=result, message="Role massal berhasil diperbarui")
+    response = SuccessResponse(data=result, message="Role massal berhasil diperbarui")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="update", module="users", new_value={"bulk": "roles", "action": body.action, "count": result["updated"]}, request=request)
+    return response
 
 
 @router.post("/bulk/status", response_model=SuccessResponse[dict])
@@ -168,10 +168,9 @@ async def bulk_status(
         user_ids=body.user_ids,
         status=body.status,
     )
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="update", module="users", new_value={"bulk": "status", "status": body.status, "count": result["updated"]}, request=request)
-        await db.commit()
-    return SuccessResponse(data=result, message="Status massal berhasil diperbarui")
+    response = SuccessResponse(data=result, message="Status massal berhasil diperbarui")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="update", module="users", new_value={"bulk": "status", "status": body.status, "count": result["updated"]}, request=request)
+    return response
 
 
 @router.post("/import", response_model=SuccessResponse[dict])
@@ -190,10 +189,9 @@ async def import_users(
         )
 
     result = await service.import_users(db, raw)
-    with contextlib.suppress(Exception):
-        await log_action(db, user_id=current_user.get("sub"), action="create", module="users", new_value={"import": True, "created": result["created"], "failed": result["failed"]}, request=request)
-        await db.commit()
-    return SuccessResponse(data=result, message="Impor selesai")
+    response = SuccessResponse(data=result, message="Impor selesai")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="create", module="users", new_value={"import": True, "created": result["created"], "failed": result["failed"]}, request=request)
+    return response
 
 
 @router.put("/{user_id}", response_model=SuccessResponse[UserWithRolesResponse])
@@ -205,11 +203,9 @@ async def update_user(
     current_user: dict = Depends(require_permission("users.update")),
 ):
     user = await service.update_user(db, user_id, name=body.name, email=str(body.email) if body.email else None)
-    with contextlib.suppress(Exception):
-        actor_id = current_user.get("sub")
-        await log_action(db, user_id=actor_id, action="update", module="users", entity_id=str(user_id), new_value={"name": body.name, "email": str(body.email) if body.email else None}, request=request)
-        await db.commit()
-    return _user_success(user, "User berhasil diperbarui")
+    response = _user_success(user, "User berhasil diperbarui")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="update", module="users", entity_id=str(user_id), new_value={"name": body.name, "email": str(body.email) if body.email else None}, request=request)
+    return response
 
 
 @router.delete("/{user_id}", response_model=SuccessResponse[None])
@@ -220,11 +216,9 @@ async def delete_user(
     current_user: dict = Depends(require_permission("users.delete")),
 ):
     await service.delete_user(db, user_id)
-    with contextlib.suppress(Exception):
-        actor_id = current_user.get("sub")
-        await log_action(db, user_id=actor_id, action="delete", module="users", entity_id=str(user_id), request=request)
-        await db.commit()
-    return SuccessResponse(data=None, message="User berhasil dihapus")
+    response = SuccessResponse(data=None, message="User berhasil dihapus")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="delete", module="users", entity_id=str(user_id), request=request)
+    return response
 
 
 @router.patch("/{user_id}/status", response_model=SuccessResponse[UserWithRolesResponse])
@@ -236,11 +230,9 @@ async def update_status(
     current_user: dict = Depends(require_permission("users.update")),
 ):
     user = await service.update_status(db, user_id, body.status)
-    with contextlib.suppress(Exception):
-        actor_id = current_user.get("sub")
-        await log_action(db, user_id=actor_id, action="status_change", module="users", entity_id=str(user_id), new_value={"status": body.status}, request=request)
-        await db.commit()
-    return _user_success(user, "Status user berhasil diperbarui")
+    response = _user_success(user, "Status user berhasil diperbarui")
+    await audit_after_commit(db, user_id=current_user.get("sub"), action="status_change", module="users", entity_id=str(user_id), new_value={"status": body.status}, request=request)
+    return response
 
 
 @router.post("/{user_id}/roles", response_model=SuccessResponse[UserWithRolesResponse])

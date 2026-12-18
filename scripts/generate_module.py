@@ -326,7 +326,6 @@ def render_router(spec: ModuleSpec) -> str:
     # the catch-all swallows its siblings — this has bitten this codebase
     # twice already (/roles/{id}/duplicate, /users/bulk).
     return f'''"""{cls} API router."""
-import contextlib
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -334,7 +333,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, require_permission
 from app.api.v1.{sing} import service
-from app.core.audit import log_action
+from app.core.audit import audit_after_commit
 from app.schemas.common import PaginatedResponse, SuccessResponse
 from app.schemas.{sing} import (
     Create{cls}Request,
@@ -364,13 +363,14 @@ async def create_{sing}(
     current_user: dict = Depends(require_permission("{spec.permission("create")}")),
 ):
     row = await service.create_{sing}(db, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="create",
-            module="{plur}", entity_id=str(row.id), request=request,
-        )
-        await db.commit()
-    return SuccessResponse(data=row)
+    # Build the response first: a lost audit entry rolls the session back,
+    # which expires `row`. The failure is logged, never swallowed.
+    response = SuccessResponse(data={cls}Response.model_validate(row))
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="create",
+        module="{plur}", entity_id=str(row.id), request=request,
+    )
+    return response
 
 
 @router.get("/{{{sing}_id}}", response_model=SuccessResponse[{cls}Response])
@@ -391,13 +391,12 @@ async def update_{sing}(
     current_user: dict = Depends(require_permission("{spec.permission("update")}")),
 ):
     row = await service.update_{sing}(db, {sing}_id, payload)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="update",
-            module="{plur}", entity_id=str({sing}_id), request=request,
-        )
-        await db.commit()
-    return SuccessResponse(data=row)
+    response = SuccessResponse(data={cls}Response.model_validate(row))
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="update",
+        module="{plur}", entity_id=str({sing}_id), request=request,
+    )
+    return response
 
 
 @router.delete("/{{{sing}_id}}", response_model=SuccessResponse[dict])
@@ -408,12 +407,10 @@ async def delete_{sing}(
     current_user: dict = Depends(require_permission("{spec.permission("delete")}")),
 ):
     await service.delete_{sing}(db, {sing}_id)
-    with contextlib.suppress(Exception):
-        await log_action(
-            db, user_id=current_user.get("sub"), action="delete",
-            module="{plur}", entity_id=str({sing}_id), request=request,
-        )
-        await db.commit()
+    await audit_after_commit(
+        db, user_id=current_user.get("sub"), action="delete",
+        module="{plur}", entity_id=str({sing}_id), request=request,
+    )
     return SuccessResponse(data={{"deleted": True}})
 '''
 

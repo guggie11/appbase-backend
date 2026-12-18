@@ -120,19 +120,28 @@ def test_no_endpoint_is_left_unguarded(spec):
 
 def test_write_endpoints_are_audited(spec):
     code = render_router(spec)
-    assert code.count("log_action") >= 3, "create/update/delete must be audited"
+    assert code.count("await audit_after_commit(") == 3, "create/update/delete must be audited"
 
 
 def test_audit_calls_match_the_real_signature(spec):
-    """log_action takes user_id/action/module/entity_id, and the caller
-    commits. An invented signature means every audit row is dropped."""
+    """audit_after_commit takes user_id/action/module/entity_id and commits
+    itself. An invented signature means every audit row is dropped."""
     code = render_router(spec)
     assert "actor_id=" not in code
     assert "resource_id=" not in code
     assert "user_id=current_user" in code
     assert "module=" in code
     assert "entity_id=" in code
-    assert code.count("await db.commit()") >= 3, "audit rows are never committed"
+
+
+def test_generated_audit_is_logged_not_swallowed(spec):
+    """#114: every generated module inherited `suppress(Exception)` around
+    its audit, so a lost entry vanished without a trace."""
+    code = render_router(spec)
+    assert "suppress(" not in code
+    assert "log_action(" not in code
+    assert "from app.core.audit import audit_after_commit" in code
+    compile(code, "<generated router>", "exec")
 
 
 # ---------------------------------------------------------------------------
